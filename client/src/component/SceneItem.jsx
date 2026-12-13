@@ -12,7 +12,7 @@ export default function SceneItem({ scene, lineCount, onRename, onCopy, onDelete
   const { t, tNodes } = useTranslation();
   // Copying again gives "name copy copy", so every copy's name is distinct and shows where it came from.
   const copyName = t('sceneDialog.copyName', { name: scene.name });
-  const castCount = scene.characters?.length || 0;
+  const castCount = scene.cast.length;
   const [mode, setMode] = useState('view'); // view | rename | copy | confirm
 
   function backToView() {

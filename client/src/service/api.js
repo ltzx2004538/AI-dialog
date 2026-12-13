@@ -1,32 +1,56 @@
-async function request(method, url, body) {
-  const res = await fetch(url, {
-    method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
+// timeoutMs: give up waiting after this long; the error then has timeout: true so the page can say so in its language.
+async function request(method, url, body, timeoutMs) {
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
+    });
+  } catch (err) {
+    if (err.name === 'TimeoutError') throw Object.assign(new Error(err.message), { timeout: true });
+    throw err;
+  }
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
   return data;
 }
 
+export const fetchWorks = () => request('GET', '/api/works');
+export const createWork = (name) => request('POST', '/api/works', { name });
+export const updateWork = (id, name) => request('PUT', `/api/works/${encodeURIComponent(id)}`, { name });
+// Also deletes the work's scenes and their lines.
+export const deleteWork = (id) => request('DELETE', `/api/works/${encodeURIComponent(id)}`);
+
 export const fetchScenes = () => request('GET', '/api/scenes');
+// scene: { workId, name, source, cast }; cast lists names of the work's characters.
 export const createScene = (scene) => request('POST', '/api/scenes', scene);
+// Left-out source or cast keeps the saved one.
 export const updateScene = (id, scene) => request('PUT', `/api/scenes/${encodeURIComponent(id)}`, scene);
 export const deleteScene = (id) => request('DELETE', `/api/scenes/${encodeURIComponent(id)}`);
-// A new scene with the same source and cast but no lines; resolves to it.
+// A new scene in the same work with the same source and cast but no lines; resolves to it.
 export const copyScene = (id, name) => request('POST', `/api/scenes/${encodeURIComponent(id)}/copy`, { name });
 
-// Each scene has its own characters ({ name, personality, source }), returned with the scene; each call resolves to the scene's updated cast.
-const charactersUrl = (sceneId, name) =>
-  `/api/scenes/${encodeURIComponent(sceneId)}/characters${name ? `/${encodeURIComponent(name)}` : ''}`;
-export const createCharacter = (sceneId, character) => request('POST', charactersUrl(sceneId), character);
-// Renaming (character.name !== name) also renames the speaker on the scene's lines.
-export const updateCharacter = (sceneId, name, character) => request('PUT', charactersUrl(sceneId, name), character);
-export const deleteCharacter = (sceneId, name) => request('DELETE', charactersUrl(sceneId, name));
+const nameSuffix = (name) => (name ? `/${encodeURIComponent(name)}` : '');
+
+// Characters ({ name, cnName, personality, source, useSource }) belong to a work; each call resolves to the work's cast.
+const charactersUrl = (workId, name) => `/api/works/${encodeURIComponent(workId)}/characters${nameSuffix(name)}`;
+export const createCharacter = (workId, character) => request('POST', charactersUrl(workId), character);
+// Renaming (character.name !== name) also renames them in every scene's cast and on the work's lines.
+export const updateCharacter = (workId, name, character) => request('PUT', charactersUrl(workId, name), character);
+// Also takes them out of every scene of the work, with all their lines.
+export const deleteCharacter = (workId, name) => request('DELETE', charactersUrl(workId, name));
 // Drafts a personality profile from character.source (pasted lines and/or links); nothing is saved.
 // Resolves to { personality, references }.
-export const generateProfile = (sceneId, { name, cnName, personality, source, llm }) =>
-  request('POST', `/api/scenes/${encodeURIComponent(sceneId)}/profile`, { name, cnName, personality, source, llm });
+export const generateProfile = (workId, { name, cnName, personality, source, llm }) =>
+  request('POST', `/api/works/${encodeURIComponent(workId)}/profile`, { name, cnName, personality, source, llm });
+
+// A scene's cast. Adding a name the work already has adds that character; a new name also creates it in the work.
+// Removing takes them out of this scene only, with their lines in it. Both resolve to the scene's characters.
+const sceneCastUrl = (sceneId, name) => `/api/scenes/${encodeURIComponent(sceneId)}/characters${nameSuffix(name)}`;
+export const addToScene = (sceneId, character) => request('POST', sceneCastUrl(sceneId), character);
+export const removeFromScene = (sceneId, name) => request('DELETE', sceneCastUrl(sceneId, name));
 
 export const fetchLines = () => request('GET', '/api/lines');
 export const createLine = (line) => request('POST', '/api/lines', line);
@@ -54,3 +78,11 @@ export const fetchStyles = () => request('GET', '/api/styles');
 export const updateStyles = (styles) => request('PUT', '/api/styles', { styles });
 
 export const fetchLlms = () => request('GET', '/api/llms');
+
+// Same as CHAT_TIMEOUT_MS in server/chat.js.
+export const CHAT_TIMEOUT_MS = 120000;
+
+// Story chat: messages is the whole conversation, oldest first, ending with the writer's question.
+// Resolves to { reply, lines: [{ speaker, cn, en }], references }; nothing is saved. Rejects with timeout: true after 2 minutes.
+export const chatAboutScene = (sceneId, { messages, llm }) =>
+  request('POST', `/api/scenes/${encodeURIComponent(sceneId)}/chat`, { messages, llm }, CHAT_TIMEOUT_MS);

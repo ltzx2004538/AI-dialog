@@ -3,7 +3,8 @@
 const http = require('http');
 
 // Answers the way a well-behaved model would, based on the output rules the app put in the system prompt.
-function autoReply(system) {
+// last: the latest message's content (the writer's question in a story chat).
+function autoReply(system, last = '') {
   let match = system.match(/Write exactly (\d+) version/);
   if (match) {
     const versions = Array.from({ length: Number(match[1]) }, (_, i) => ({ cn: `中文版本${i + 1}`, en: `English version ${i + 1}` }));
@@ -24,6 +25,13 @@ function autoReply(system) {
   if (/voice profile/.test(system)) return '性格：冷静、克制\n说话方式：句子短';
   if (/^Translate only/.test(system)) {
     return JSON.stringify({ text: /into English/.test(system) ? 'Translated into English.' : '翻译成的中文。' });
+  }
+  if (/^Story discussion/.test(system)) {
+    // Suggests lines only when asked to, like a model following the "leave the block out" rule.
+    if (!/write|lines|台词/i.test(last)) return 'Mock story reply.';
+    const speakers = system.match(/"speaker" must be one of: (.+?)\.\n/)[1].split(', ');
+    const lines = speakers.slice(0, 2).map((speaker, i) => ({ speaker, cn: `建议${i + 1}`, en: `Suggested line ${i + 1}` }));
+    return `Mock story reply.\n<lines>\n${JSON.stringify(lines)}\n</lines>`;
   }
   return 'unrecognized request';
 }
@@ -47,13 +55,14 @@ async function startMockLlm() {
       const body = await readJson(req);
       const system = body.messages.find((m) => m.role === 'system')?.content || '';
       const user = body.messages.find((m) => m.role === 'user')?.content || '';
-      requests.push({ model: body.model, system, user, auth: req.headers.authorization });
+      requests.push({ model: body.model, system, user, messages: body.messages, auth: req.headers.authorization });
       const next = queue.shift();
+      if (next?.delayMs) await new Promise((resolve) => setTimeout(resolve, next.delayMs));
       if (next?.status) {
         res.writeHead(next.status, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: { message: next.message || 'mock error' } }));
       }
-      const content = next?.content ?? autoReply(system);
+      const content = next?.content ?? autoReply(system, body.messages.at(-1)?.content);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }));
     }
@@ -73,7 +82,7 @@ async function startMockLlm() {
     url,
     requests,
     pages,
-    // reply: { content } for an exact model answer, or { status, message } for an HTTP error.
+    // reply: { content } for an exact model answer, or { status, message } for an HTTP error; delayMs answers late.
     queueReply(reply) {
       queue.push(reply);
     },

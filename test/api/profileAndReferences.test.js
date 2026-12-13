@@ -1,4 +1,4 @@
-// Character profile generation (POST /api/scenes/:id/profile) and reference loading: links in the instruction
+// Character profile generation (POST /api/works/:id/profile) and reference loading: links in the instruction
 // or a source are fetched (from the mock page server), long pages are cut around the scene, failures are reported.
 const assert = require('node:assert/strict');
 const { after, before, test } = require('node:test');
@@ -23,7 +23,7 @@ after(() => app.stop());
 
 test('profile: summarizes pasted lines into plain text and saves nothing', async () => {
   const before = app.readData();
-  const { status, body } = await app.api('POST', '/api/scenes/S001/profile', {
+  const { status, body } = await app.api('POST', '/api/works/W001/profile', {
     name: 'Alex',
     cnName: '亚历克斯',
     personality: '冷静',
@@ -40,7 +40,7 @@ test('profile: summarizes pasted lines into plain text and saves nothing', async
 
 test('profile: reads a linked quotes page (main content only) and reports it', async () => {
   const url = `${app.llm.url}/quotes`;
-  const { body } = await app.api('POST', '/api/scenes/S001/profile', { name: 'Alex', source: url });
+  const { body } = await app.api('POST', '/api/works/W001/profile', { name: 'Alex', source: url });
   const fetched = body.references.find((r) => r.url === url);
   assert.equal(fetched.ok, true);
   const { user } = app.llm.lastRequest();
@@ -50,19 +50,19 @@ test('profile: reads a linked quotes page (main content only) and reports it', a
 
 test('profile: a code fence around the answer is removed', async () => {
   app.llm.queueReply({ content: '```\n性格：急躁\n```' });
-  const { body } = await app.api('POST', '/api/scenes/S001/profile', { name: 'Alex', source: 'Alex: Hurry.' });
+  const { body } = await app.api('POST', '/api/works/W001/profile', { name: 'Alex', source: 'Alex: Hurry.' });
   assert.equal(body.personality, '性格：急躁');
 });
 
-test('profile: needs a name, a source that can be read, and an existing scene', async () => {
-  assert.equal((await app.api('POST', '/api/scenes/S001/profile', { name: '', source: 'x' })).status, 400);
-  assert.equal((await app.api('POST', '/api/scenes/S001/profile', { name: 'Alex', source: ' ' })).status, 400);
-  const broken = await app.api('POST', '/api/scenes/S001/profile', { name: 'Alex', source: `${app.llm.url}/missing` });
+test('profile: needs a name, a source that can be read, and an existing work', async () => {
+  assert.equal((await app.api('POST', '/api/works/W001/profile', { name: '', source: 'x' })).status, 400);
+  assert.equal((await app.api('POST', '/api/works/W001/profile', { name: 'Alex', source: ' ' })).status, 400);
+  const broken = await app.api('POST', '/api/works/W001/profile', { name: 'Alex', source: `${app.llm.url}/missing` });
   assert.equal(broken.status, 400);
   assert.match(broken.body.error, /404/);
-  assert.equal((await app.api('POST', '/api/scenes/S999/profile', { name: 'Alex', source: 'x' })).status, 404);
+  assert.equal((await app.api('POST', '/api/works/W999/profile', { name: 'Alex', source: 'x' })).status, 404);
   app.llm.queueReply({ content: '   ' });
-  assert.equal((await app.api('POST', '/api/scenes/S001/profile', { name: 'Alex', source: 'x' })).status, 502);
+  assert.equal((await app.api('POST', '/api/works/W001/profile', { name: 'Alex', source: 'x' })).status, 502);
 });
 
 test('references: links in the extra instruction are fetched; failures and unsupported types are reported', async () => {

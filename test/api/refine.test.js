@@ -8,7 +8,7 @@ let app;
 before(async () => {
   const data = seedData();
   data.scenes[0].source = 'Sam: You are late again tonight.\nAlex: Something came up on the way.\nSam: Again?';
-  data.scenes[0].characters[0].source = 'Alex quotes: I keep my promises.';
+  data.works[0].characters[0].source = 'Alex quotes: I keep my promises.';
   app = await startApp({ data });
 });
 after(() => app.stop());
@@ -62,11 +62,11 @@ test("another speaker's source is not sent when refining someone else", async ()
 
 test('useSource off: the character source is skipped (the personality holds the profile)', async () => {
   const alex = (await app.api('GET', '/api/scenes/S001/characters')).body[0];
-  await app.api('PUT', '/api/scenes/S001/characters/Alex', { ...alex, useSource: false });
+  await app.api('PUT', '/api/works/W001/characters/Alex', { ...alex, useSource: false });
   const { body } = await app.api('POST', '/api/lines/L002/refine', {});
   assert.equal(body.references.length, 1);
   assert.doesNotMatch(app.llm.lastRequest().user, /I keep my promises/);
-  await app.api('PUT', '/api/scenes/S001/characters/Alex', alex);
+  await app.api('PUT', '/api/works/W001/characters/Alex', alex);
 });
 
 test('a draft replaces the saved line in the prompt, but the saved line is not changed', async () => {

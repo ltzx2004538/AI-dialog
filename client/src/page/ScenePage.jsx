@@ -6,16 +6,18 @@ import IconButton from '../component/IconButton.jsx';
 import LineList from '../component/LineList.jsx';
 import PredictDialog from '../component/PredictDialog.jsx';
 import SceneDialog from '../component/SceneDialog.jsx';
+import StoryChat from '../component/StoryChat.jsx';
 import {
-  createCharacter,
+  addToScene,
+  chatAboutScene,
   createLine,
-  deleteCharacter,
   deleteLine,
   generateProfile,
   fetchLines,
   fetchLlms,
   fetchScenes,
   fetchStyles,
+  fetchWorks,
   predictLines,
   refineLine,
   translateLine,
@@ -23,9 +25,28 @@ import {
   updateLine,
   updateLineOrder,
   updateScene,
+  removeFromScene,
 } from '../service/api.js';
+import {
+  addMissingCharacters,
+  castCharacters,
+  otherCharacters,
+  renameInScenes,
+  renameSpeaker,
+  setSceneCast,
+  setWorkCharacters,
+} from '../service/cast.js';
+import {
+  CHAT_LLM_STORAGE_KEY,
+  chatErrorCode,
+  chatLlmId,
+  chatStorageKey,
+  markAdded,
+  messagesToSend,
+  parseStoredChat,
+} from '../service/chat.js';
 import { applyLineOrder } from '../service/lines.js';
-import { sceneIdFromParam } from '../service/routes.js';
+import { sceneIdFromParam, workPath } from '../service/routes.js';
 import { readStorage, writeStorage } from '../service/storage.js';
 import { useTranslation } from '../translation/index.jsx';
 
@@ -35,6 +56,7 @@ export default function ScenePage() {
   const { t } = useTranslation();
   const { sceneNumber } = useParams();
   const sceneId = sceneIdFromParam(sceneNumber);
+  const [works, setWorks] = useState([]);
   const [scenes, setScenes] = useState(null);
   const [lines, setLines] = useState([]);
   const [showCharacters, setShowCharacters] = useState(false);
@@ -44,11 +66,16 @@ export default function ScenePage() {
   const [llms, setLlms] = useState([]);
   const [llmId, setLlmId] = useState(() => readStorage(LLM_STORAGE_KEY));
   const [styles, setStyles] = useState([]);
+  const [chatMessages, setChatMessages] = useState(() => parseStoredChat(readStorage(chatStorageKey(sceneId))));
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState('');
+  const [chosenChatLlm, setChosenChatLlm] = useState(() => readStorage(CHAT_LLM_STORAGE_KEY));
   const listEnd = useRef(null);
 
   useEffect(() => {
-    Promise.all([fetchScenes(), fetchLines()])
-      .then(([loadedScenes, loadedLines]) => {
+    Promise.all([fetchWorks(), fetchScenes(), fetchLines()])
+      .then(([loadedWorks, loadedScenes, loadedLines]) => {
+        setWorks(loadedWorks);
         setScenes(loadedScenes);
         setLines(loadedLines);
       })
@@ -62,8 +89,23 @@ export default function ScenePage() {
       .catch((err) => setError(err.message));
   }, []);
 
+  // The chat belongs to the scene: switching scenes (same page component, new URL) loads that scene's conversation.
+  useEffect(() => {
+    setChatMessages(parseStoredChat(readStorage(chatStorageKey(sceneId))));
+    setChatError('');
+  }, [sceneId]);
+
   // Fall back to the first LLM if the stored one was removed from .env.
   const activeLlmId = llms.some((l) => l.id === llmId) ? llmId : llms[0]?.id;
+
+  const chatLlmProps = {
+    llms,
+    value: chatLlmId(llms, chosenChatLlm, activeLlmId),
+    onChange: (id) => {
+      setChosenChatLlm(id);
+      writeStorage(CHAT_LLM_STORAGE_KEY, id);
+    },
+  };
 
   const llmProps = {
     llms,
@@ -83,8 +125,10 @@ export default function ScenePage() {
   const scene = scenes?.find((s) => s.id === sceneId);
   const sceneLines = useMemo(() => lines.filter((l) => l.sceneId === sceneId), [lines, sceneId]);
 
-  // The cast belongs to the scene: scene.characters is [{ name, cnName, personality, source }].
-  const characters = scene?.characters || [];
+  // Characters belong to the work; the scene's cast lists which of them are in it.
+  const work = works.find((w) => w.id === scene?.workId);
+  const characters = useMemo(() => castCharacters(work, scene), [work, scene]);
+  const others = useMemo(() => otherCharacters(work, scene), [work, scene]);
   const speakers = useMemo(() => characters.map((c) => c.name), [characters]);
   const speakerProps = { speakers };
   const cnNames = useMemo(() => Object.fromEntries(characters.map((c) => [c.name, c.cnName])), [characters]);
@@ -95,25 +139,34 @@ export default function ScenePage() {
     return counts;
   }, [sceneLines]);
 
-  const setCharacters = (cast) => setScenes((prev) => prev.map((s) => (s.id === sceneId ? { ...s, characters: cast } : s)));
+  // Adding a new name creates the character in the work too, so the work's list takes in whoever it lacks.
+  async function addCharacter(character) {
+    const cast = await addToScene(sceneId, character);
+    setWorks((prev) => addMissingCharacters(prev, work.id, cast));
+    setScenes((prev) => setSceneCast(prev, sceneId, cast));
+  }
 
   // Dialog handlers throw on failure so CharactersDialog can show the error itself.
   const characterHandlers = {
-    onAdd: async (character) => setCharacters(await createCharacter(sceneId, character)),
+    onAdd: addCharacter,
+    onAddExisting: (name) => addCharacter({ name }),
+    // Edits the work's character, so every scene of the work sees the change.
     onUpdate: async (name, character) => {
-      setCharacters(await updateCharacter(sceneId, name, character));
-      // On rename the server changed the speaker on this scene's lines too.
-      setLines((prev) =>
-        prev.map((l) => (l.sceneId === sceneId && l.speaker === name ? { ...l, speaker: character.name } : l))
-      );
+      const cast = await updateCharacter(work.id, name, character);
+      const workSceneIds = scenes.filter((s) => s.workId === work.id).map((s) => s.id);
+      setWorks((prev) => setWorkCharacters(prev, work.id, cast));
+      // On rename the server changed every scene's cast and the work's lines too.
+      setScenes((prev) => renameInScenes(prev, work.id, name, character.name));
+      setLines((prev) => renameSpeaker(prev, workSceneIds, name, character.name));
     },
+    // Only out of this scene; the server deleted their lines here too.
     onDelete: async (name) => {
-      setCharacters(await deleteCharacter(sceneId, name));
-      // The server deleted the character's lines in this scene too.
+      const cast = await removeFromScene(sceneId, name);
+      setScenes((prev) => setSceneCast(prev, sceneId, cast));
       setLines((prev) => prev.filter((l) => !(l.sceneId === sceneId && l.speaker === name)));
     },
     // Uses the LLM picked at the bottom of the page; a stronger model gives a better profile.
-    onGenerateProfile: (character) => generateProfile(sceneId, { ...character, llm: activeLlmId }),
+    onGenerateProfile: (character) => generateProfile(work.id, { ...character, llm: activeLlmId }),
   };
 
   function openCharacters() {
@@ -145,9 +198,77 @@ export default function ScenePage() {
     requestAnimationFrame(() => listEnd.current?.scrollIntoView({ behavior: 'smooth' }));
   }
 
+  // update(prev) -> next; works on the latest messages, since replies and added lines arrive after an await.
+  function updateChat(update) {
+    const key = chatStorageKey(sceneId);
+    setChatMessages((prev) => {
+      const next = update(prev);
+      writeStorage(key, JSON.stringify(next));
+      return next;
+    });
+  }
+
+  // A failed question stays visible (marked, with the error code) but is not sent again, so the next question still
+  // gets a clean history. history: the conversation to ask after; a retry passes it without the failed question.
+  async function sendChat(text, history = chatMessages) {
+    const asked = [...history, { role: 'user', content: text }];
+    const index = asked.length - 1;
+    updateChat(() => asked);
+    setChatLoading(true);
+    setChatError('');
+    try {
+      const { reply, lines } = await chatAboutScene(sceneId, { messages: messagesToSend(asked), llm: chatLlmProps.value });
+      const answer = { role: 'assistant', content: reply };
+      if (lines.length) Object.assign(answer, { lines, added: [] });
+      updateChat((prev) => [...prev, answer]);
+    } catch (err) {
+      const errorCode = chatErrorCode(err);
+      updateChat((prev) => prev.map((m, i) => (i === index ? { ...m, failed: true, errorCode } : m)));
+      // The bubble shows only the code; a timeout has none, so it gets its explanation below.
+      if (err.timeout) setChatError(t('storyChat.timeout'));
+    } finally {
+      setChatLoading(false);
+    }
+  }
+
+  // The failed question moves to the end and is asked again, so it is not shown twice.
+  function retryChat(index) {
+    sendChat(chatMessages[index].content, chatMessages.filter((_, i) => i !== index));
+  }
+
+  // Suggested lines from a reply go to the end of the scene one by one, like predicted lines, so they keep their order.
+  async function addChatLines(messageIndex, lineIndexes) {
+    const message = chatMessages[messageIndex];
+    setChatError('');
+    try {
+      for (const index of lineIndexes) {
+        const created = await createLine({ ...message.lines[index], sceneId });
+        setLines((prev) => [...prev, created]);
+        updateChat((prev) => markAdded(prev, messageIndex, [index]));
+      }
+      requestAnimationFrame(() => listEnd.current?.scrollIntoView({ behavior: 'smooth' }));
+    } catch (err) {
+      setChatError(err.message);
+    }
+  }
+
+  function clearChat() {
+    setChatError('');
+    updateChat(() => []);
+  }
+
   function renderCharactersDialog() {
     if (!showCharacters) return null;
-    return <CharactersDialog characters={characters} lineCounts={lineCounts} {...characterHandlers} onClose={closeCharacters} />;
+    return (
+      <CharactersDialog
+        scope="scene"
+        characters={characters}
+        others={others}
+        lineCounts={lineCounts}
+        {...characterHandlers}
+        onClose={closeCharacters}
+      />
+    );
   }
 
   // Disabled with an explanation when no LLM is configured in .env.
@@ -179,7 +300,7 @@ export default function ScenePage() {
     setShowSettings(false);
   }
 
-  // scene: { name, source }
+  // scene: { name, source, cast }
   function saveSettings(changes) {
     closeSettings();
     run(async () => {
@@ -194,6 +315,8 @@ export default function ScenePage() {
       <SceneDialog
         title={t('sceneDialog.editTitle')}
         initialValue={scene}
+        characters={work?.characters || []}
+        lockedNames={Object.keys(lineCounts)}
         confirmText={t('sceneDialog.save')}
         onConfirm={saveSettings}
         onCancel={closeSettings}
@@ -243,17 +366,27 @@ export default function ScenePage() {
 
   const lineProps = { speakerProps, cnNames, refineProps, onUpdate: handleUpdate, onDelete: handleDelete };
 
-  const backLink = <Link to="/" className="back-link">{t('scene.back')}</Link>;
+  let backLink = <Link to="/" className="back-link">{t('work.back')}</Link>;
+  if (work) backLink = <Link to={workPath(work.id)} className="back-link">{t('scene.back', { work: work.name })}</Link>;
+
+  function renderError() {
+    if (!error) return null;
+    return <div className="error">⚠ {error}</div>;
+  }
 
   // Still loading (and no load error yet).
   if (!scenes && !error) return backLink;
+
+  function renderNotFound() {
+    if (error) return renderError();
+    return <p className="empty">{t('scene.notFound')}</p>;
+  }
 
   if (!scene) {
     return (
       <div className="scene-page">
         {backLink}
-        {error && <div className="error">⚠ {error}</div>}
-        {!error && <p className="empty">{t('scene.notFound')}</p>}
+        {renderNotFound()}
       </div>
     );
   }
@@ -274,7 +407,7 @@ export default function ScenePage() {
         </div>
       </div>
 
-      {error && <div className="error">⚠ {error}</div>}
+      {renderError()}
 
       <LineList lines={sceneLines} lineProps={lineProps} onReorder={handleReorder}>
         <li ref={listEnd} className="list-end">
@@ -287,6 +420,18 @@ export default function ScenePage() {
       {renderCharactersDialog()}
       {renderPredictDialog()}
       {renderSettingsDialog()}
+      <StoryChat
+        messages={chatMessages}
+        loading={chatLoading}
+        error={chatError}
+        disabled={!llms.length}
+        cnNames={cnNames}
+        llmProps={chatLlmProps}
+        onSend={sendChat}
+        onRetry={retryChat}
+        onAddLines={addChatLines}
+        onClear={clearChat}
+      />
     </div>
   );
 }

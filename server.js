@@ -15,6 +15,7 @@ try {
   // No .env file.
 }
 
+const { chatAboutScene } = require('./server/chat.js');
 const { publicLlms } = require('./server/llm.js');
 const { predictLines } = require('./server/predict.js');
 const { summarizeCharacter } = require('./server/profile.js');
@@ -24,6 +25,7 @@ const { translateLine } = require('./server/translate.js');
 
 const PORT = process.env.PORT || 3000;
 const DATA_FILE = process.env.DIALOGUE_DATA_FILE || path.join(__dirname, 'dialogue.json');
+const BACKUP_FILE = DATA_FILE + '.before-works.bak';
 const PUBLIC_DIR = path.join(__dirname, 'dist');
 
 const MIME = {
@@ -41,9 +43,12 @@ function load() {
   try {
     raw = fs.readFileSync(DATA_FILE, 'utf8');
   } catch {
-    return { nextSceneNumber: 1, nextLineNumber: 1, scenes: [], lines: [] };
+    return { nextWorkNumber: 1, nextSceneNumber: 1, nextLineNumber: 1, works: [], scenes: [], lines: [] };
   }
-  const data = migrate(JSON.parse(raw));
+  const parsed = JSON.parse(raw);
+  // Merging per-scene casts into one cast per work can drop a differing personality, so keep the old file once.
+  if (!parsed.works && !fs.existsSync(BACKUP_FILE)) fs.writeFileSync(BACKUP_FILE, raw, 'utf8');
+  const data = migrate(parsed);
   // Write migrated data back right away, so dialogue.json always shows the current format.
   if (JSON.stringify(data, null, 2) !== raw) save(data);
   return data;
@@ -61,17 +66,49 @@ function migrate(data) {
     };
   }
   data.lines = data.lines.map(migrateLine);
-  // Each scene keeps its own cast. Older files had one shared top-level list of names (seed every scene from it),
+  if (!data.works) data = groupIntoWork(migrateSceneCasts(data));
+  data.works = data.works.map((w) => ({ ...w, characters: w.characters.map(migrateCharacter) }));
+  // source (the original script for the scene) came later; keep it right after the name.
+  data.scenes = data.scenes.map(({ id, workId, name, source = '', cast = [], ...rest }) => ({ id, workId, name, source, cast, ...rest }));
+  return data;
+}
+
+// Before works existed every scene had its own full cast (characters).
+function migrateSceneCasts(data) {
+  // Each scene kept its own cast. Older files had one shared top-level list of names (seed every scene from it),
   // or none at all: then only the people already speaking in the scene, since the cast is the writer's own.
   const shared = data.characters || [];
   delete data.characters;
   data.scenes = data.scenes.map((s) =>
     s.characters ? s : { ...s, characters: seedCast(shared, data.lines.filter((l) => l.sceneId === s.id)) }
   );
-  // source (the original script for the scene) came later; keep it right after the name.
-  data.scenes = data.scenes.map(({ id, name, source = '', ...rest }) => ({ id, name, source, ...rest }));
   data.scenes = data.scenes.map((s) => ({ ...s, characters: s.characters.map(migrateCharacter) }));
   return data;
+}
+
+// Works came after scenes: all existing scenes go into one work, and their casts merge into the work's cast.
+// The same name (any case) is one character; empty fields are filled from later scenes. Speakers take the merged spelling.
+function groupIntoWork(data) {
+  const characters = [];
+  const find = (name) => characters.find((c) => c.name.toLowerCase() === name.toLowerCase());
+  for (const scene of data.scenes) {
+    for (const character of scene.characters) {
+      const known = find(character.name);
+      if (!known) characters.push({ ...character });
+      else for (const key of ['cnName', 'personality', 'source']) if (!known[key]) known[key] = character[key];
+    }
+  }
+  const works = data.scenes.length ? [{ id: makeId('W', 1), name: 'Work 1', characters }] : [];
+  const scenes = data.scenes.map(({ characters: cast, ...scene }) => ({
+    ...scene,
+    workId: works[0].id,
+    cast: [...new Set(cast.map((c) => find(c.name).name))],
+  }));
+  const lines = data.lines.map((l) => {
+    const known = !SPECIAL_SPEAKERS.includes(l.speaker) && find(l.speaker);
+    return known ? { ...l, speaker: known.name } : l;
+  });
+  return { nextWorkNumber: works.length + 1, nextSceneNumber: data.nextSceneNumber, nextLineNumber: data.nextLineNumber, works, scenes, lines };
 }
 
 // Base names (strings or characters) plus anyone already speaking in the scene.
@@ -161,6 +198,32 @@ function cleanCharacter(body) {
   };
 }
 
+// cast: names of the work's characters in the scene, kept in the order given. Resolves to {} when left out,
+// so renaming a scene alone keeps its cast.
+function cleanCast(input, work) {
+  if (input === undefined) return {};
+  if (!Array.isArray(input)) return { error: 'cast must be a list of character names' };
+  const cast = [];
+  for (const raw of input) {
+    const known = work.characters.find((c) => c.name === String(raw).trim());
+    if (!known) return { error: `${raw} is not a character of ${work.id}` };
+    if (!cast.includes(known.name)) cast.push(known.name);
+  }
+  return { cast };
+}
+
+// Characters live on the work; a scene only lists names. The AI modules read scene.characters, so they get the
+// work's characters for the cast, in the cast's order.
+function withCharacters(data, scene) {
+  const work = data.works.find((w) => w.id === scene.workId);
+  const characters = scene.cast.map((name) => work.characters.find((c) => c.name === name)).filter(Boolean);
+  return { ...scene, characters };
+}
+
+function speakersOf(data, sceneIds) {
+  return new Set(data.lines.filter((l) => sceneIds.includes(l.sceneId) && !SPECIAL_SPEAKERS.includes(l.speaker)).map((l) => l.speaker));
+}
+
 // A line needs a speaker and at least one of cn / en.
 function cleanLine(body) {
   const speaker = String(body.speaker || '').trim();
@@ -169,13 +232,54 @@ function cleanLine(body) {
   return speaker && (cn || en) ? { speaker, cn, en } : null;
 }
 
+// A work holds scenes and the one cast they all pick from. Deleting it deletes its scenes and their lines.
+async function handleWorks(req, res, data, id) {
+  if (!id && req.method === 'GET') return send(res, 200, data.works);
+
+  if (!id && req.method === 'POST') {
+    const name = String((await readBody(req)).name || '').trim();
+    if (!name) return send(res, 400, { error: 'name is required' });
+    const created = { id: makeId('W', data.nextWorkNumber++), name, characters: [] };
+    data.works.push(created);
+    save(data);
+    return send(res, 201, created);
+  }
+
+  const index = data.works.findIndex((w) => w.id === id);
+  if (index === -1) return send(res, 404, { error: `work ${id} not found` });
+
+  if (req.method === 'PUT') {
+    const name = String((await readBody(req)).name || '').trim();
+    if (!name) return send(res, 400, { error: 'name is required' });
+    data.works[index] = { ...data.works[index], name };
+    save(data);
+    return send(res, 200, data.works[index]);
+  }
+
+  if (req.method === 'DELETE') {
+    const sceneIds = data.scenes.filter((s) => s.workId === id).map((s) => s.id);
+    data.works.splice(index, 1);
+    data.scenes = data.scenes.filter((s) => s.workId !== id);
+    data.lines = data.lines.filter((l) => !sceneIds.includes(l.sceneId));
+    save(data);
+    return send(res, 200, { id });
+  }
+
+  send(res, 405, { error: 'method not allowed' });
+}
+
 async function handleScenes(req, res, data, id) {
   if (!id && req.method === 'GET') return send(res, 200, data.scenes);
 
   if (!id && req.method === 'POST') {
-    const scene = cleanScene(await readBody(req));
+    const body = await readBody(req);
+    const scene = cleanScene(body);
     if (!scene) return send(res, 400, { error: 'name is required' });
-    const created = { id: makeId('S', data.nextSceneNumber++), source: '', ...scene, characters: [] };
+    const work = data.works.find((w) => w.id === body.workId);
+    if (!work) return send(res, 400, { error: `work ${body.workId} not found` });
+    const { cast = [], error } = cleanCast(body.cast, work);
+    if (error) return send(res, 400, { error });
+    const created = { id: makeId('S', data.nextSceneNumber++), workId: work.id, source: '', ...scene, cast };
     data.scenes.push(created);
     save(data);
     return send(res, 201, created);
@@ -185,9 +289,15 @@ async function handleScenes(req, res, data, id) {
   if (index === -1) return send(res, 404, { error: `scene ${id} not found` });
 
   if (req.method === 'PUT') {
-    const scene = cleanScene(await readBody(req));
+    const body = await readBody(req);
+    const scene = cleanScene(body);
     if (!scene) return send(res, 400, { error: 'name is required' });
-    data.scenes[index] = { ...data.scenes[index], ...scene };
+    const { cast, error } = cleanCast(body.cast, data.works.find((w) => w.id === data.scenes[index].workId));
+    if (error) return send(res, 400, { error });
+    // Taking someone out of the cast would orphan their lines; removing them with their lines is a separate, confirmed step.
+    const missing = cast && [...speakersOf(data, [id])].find((name) => !cast.includes(name));
+    if (missing) return send(res, 400, { error: `${missing} has lines in this scene and must stay in the cast` });
+    data.scenes[index] = { ...data.scenes[index], ...scene, ...(cast && { cast }) };
     save(data);
     return send(res, 200, data.scenes[index]);
   }
@@ -202,7 +312,7 @@ async function handleScenes(req, res, data, id) {
   send(res, 405, { error: 'method not allowed' });
 }
 
-// A big scene continued in a new one: same source and cast (personalities, profiles), none of the lines.
+// A big scene continued in a new one: same work, source and cast, none of the lines.
 // The copy goes right after the original, so the scene list still reads in story order.
 async function handleSceneCopy(req, res, data, scene) {
   if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });
@@ -210,9 +320,10 @@ async function handleSceneCopy(req, res, data, scene) {
   if (!body) return send(res, 400, { error: 'name is required' });
   const created = {
     id: makeId('S', data.nextSceneNumber++),
+    workId: scene.workId,
     name: body.name,
     source: scene.source,
-    characters: scene.characters.map((c) => ({ ...c })),
+    cast: [...scene.cast],
   };
   data.scenes.splice(data.scenes.indexOf(scene) + 1, 0, created);
   save(data);
@@ -262,7 +373,7 @@ async function handleRefine(req, res, data, id) {
   if (!target) return send(res, 404, { error: `line ${id} not found` });
 
   const body = await readBody(req);
-  const scene = data.scenes.find((s) => s.id === target.sceneId);
+  const scene = withCharacters(data, data.scenes.find((s) => s.id === target.sceneId));
   // body.draft ({ cn, en }) is the writer's edited version when refining again; the saved line is untouched until they save.
   // The draft replaces the line in the scene script too, so the model never sees two versions of it.
   const draft = body.draft && cleanLine({ speaker: target.speaker, ...body.draft });
@@ -303,7 +414,7 @@ async function handleTranslate(req, res, data, id) {
   const body = await readBody(req);
   const draft = body.draft && cleanLine({ speaker: target.speaker, ...body.draft });
   const result = await translateLine({
-    scene: data.scenes.find((s) => s.id === target.sceneId),
+    scene: withCharacters(data, data.scenes.find((s) => s.id === target.sceneId)),
     target,
     draft: draft || undefined,
     to: body.to,
@@ -335,43 +446,96 @@ async function handlePredict(req, res, data, scene) {
   send(res, 200, result);
 }
 
-// A scene's characters ({ name, cnName, personality, source, useSource }) are identified by name. Renaming also renames the speaker on the scene's lines.
-async function handleCharacters(req, res, data, scene, name) {
-  const cast = scene.characters;
-  if (!name && req.method === 'GET') return send(res, 200, cast);
+// Story chat: body.messages is the whole conversation kept by the browser; resolves to { reply, lines, references }.
+// lines are suggested lines the writer may add with POST /api/lines; nothing is saved here.
+async function handleChat(req, res, data, scene) {
+  if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });
+  const body = await readBody(req);
+  const result = await chatAboutScene({
+    scene,
+    sceneLines: data.lines.filter((l) => l.sceneId === scene.id),
+    messages: body.messages,
+    llmId: body.llm || undefined,
+  });
+  send(res, 200, result);
+}
 
-  const taken = (candidate, except) =>
-    [...cast.map((c) => c.name), ...SPECIAL_SPEAKERS].some((c) => c !== except && c.toLowerCase() === candidate.toLowerCase());
+// The work's characters ({ name, cnName, personality, source, useSource }), identified by name (any case) within the work.
+// Renaming also renames them in every scene's cast and on the lines; deleting removes them from every scene with their lines.
+async function handleWorkCharacters(req, res, data, work, name) {
+  const cast = work.characters;
+  if (!name && req.method === 'GET') return send(res, 200, cast);
 
   if (!name && req.method === 'POST') {
     const character = cleanCharacter(await readBody(req));
     if (!character) return send(res, 400, { error: 'name is required' });
-    if (taken(character.name)) return send(res, 400, { error: `${character.name} already exists` });
+    if (nameTaken(work, character.name)) return send(res, 400, { error: `${character.name} already exists` });
     cast.push(character);
     save(data);
     return send(res, 201, cast);
   }
 
   const index = cast.findIndex((c) => c.name === name);
-  if (index === -1) return send(res, 404, { error: `character ${name} not found in ${scene.id}` });
-  const speaksHere = (l) => l.sceneId === scene.id && l.speaker === name;
+  if (index === -1) return send(res, 404, { error: `character ${name} not found in ${work.id}` });
+  const scenes = data.scenes.filter((s) => s.workId === work.id);
+  const speaksHere = (l) => l.speaker === name && scenes.some((s) => s.id === l.sceneId);
 
   if (req.method === 'PUT') {
     const character = cleanCharacter(await readBody(req));
     if (!character) return send(res, 400, { error: 'name is required' });
-    if (taken(character.name, name)) return send(res, 400, { error: `${character.name} already exists` });
+    if (nameTaken(work, character.name, name)) return send(res, 400, { error: `${character.name} already exists` });
     cast[index] = character;
+    for (const s of scenes) s.cast = s.cast.map((n) => (n === name ? character.name : n));
     data.lines = data.lines.map((l) => (speaksHere(l) ? { ...l, speaker: character.name } : l));
     save(data);
     return send(res, 200, cast);
   }
 
-  // Also deletes the character's lines in this scene; the client confirms that first.
+  // Also deletes the character's lines in every scene of the work; the client confirms that first.
   if (req.method === 'DELETE') {
     cast.splice(index, 1);
+    for (const s of scenes) s.cast = s.cast.filter((n) => n !== name);
     data.lines = data.lines.filter((l) => !speaksHere(l));
     save(data);
     return send(res, 200, cast);
+  }
+
+  send(res, 405, { error: 'method not allowed' });
+}
+
+function nameTaken(work, candidate, except) {
+  return [...work.characters.map((c) => c.name), ...SPECIAL_SPEAKERS].some(
+    (c) => c !== except && c.toLowerCase() === candidate.toLowerCase()
+  );
+}
+
+// A scene's cast, picked from its work. POST with the name of a work character adds them; with a new name it also
+// creates the character in the work. DELETE takes them out of this scene only, with their lines here.
+// Editing a character goes through the work. Every call resolves to the scene's characters.
+async function handleSceneCharacters(req, res, data, scene, name) {
+  const work = data.works.find((w) => w.id === scene.workId);
+  const resolved = () => withCharacters(data, scene).characters;
+  if (!name && req.method === 'GET') return send(res, 200, resolved());
+
+  if (!name && req.method === 'POST') {
+    const character = cleanCharacter(await readBody(req));
+    if (!character) return send(res, 400, { error: 'name is required' });
+    const known = work.characters.find((c) => c.name.toLowerCase() === character.name.toLowerCase());
+    if (known && scene.cast.includes(known.name)) return send(res, 400, { error: `${known.name} is already in the scene` });
+    if (!known && nameTaken(work, character.name)) return send(res, 400, { error: `${character.name} is reserved` });
+    if (!known) work.characters.push(character);
+    scene.cast.push(known ? known.name : character.name);
+    save(data);
+    return send(res, 201, resolved());
+  }
+
+  if (!scene.cast.includes(name)) return send(res, 404, { error: `character ${name} not found in ${scene.id}` });
+
+  if (req.method === 'DELETE') {
+    scene.cast = scene.cast.filter((n) => n !== name);
+    data.lines = data.lines.filter((l) => !(l.sceneId === scene.id && l.speaker === name));
+    save(data);
+    return send(res, 200, resolved());
   }
 
   send(res, 405, { error: 'method not allowed' });
@@ -400,11 +564,37 @@ async function handleApi(req, res, url) {
   const translate = url.pathname.match(/^\/api\/lines\/([^/]+)\/translate$/);
   if (translate) return handleTranslate(req, res, data, decodeURIComponent(translate[1]));
 
+  const profile = url.pathname.match(/^\/api\/works\/([^/]+)\/profile$/);
+  if (profile) {
+    if (!data.works.some((w) => w.id === decodeURIComponent(profile[1]))) {
+      return send(res, 404, { error: `work ${profile[1]} not found` });
+    }
+    return handleProfile(req, res);
+  }
+
+  const workCharacters = url.pathname.match(/^\/api\/works\/([^/]+)\/characters(?:\/([^/]+))?$/);
+  if (workCharacters) {
+    const [workId, name] = workCharacters.slice(1).map((p) => p && decodeURIComponent(p));
+    const work = data.works.find((w) => w.id === workId);
+    if (!work) return send(res, 404, { error: `work ${workId} not found` });
+    return handleWorkCharacters(req, res, data, work, name);
+  }
+
+  const works = url.pathname.match(/^\/api\/works(?:\/([^/]+))?$/);
+  if (works) return handleWorks(req, res, data, works[1] && decodeURIComponent(works[1]));
+
   const predict = url.pathname.match(/^\/api\/scenes\/([^/]+)\/predict$/);
   if (predict) {
     const scene = data.scenes.find((s) => s.id === decodeURIComponent(predict[1]));
     if (!scene) return send(res, 404, { error: `scene ${predict[1]} not found` });
-    return handlePredict(req, res, data, scene);
+    return handlePredict(req, res, data, withCharacters(data, scene));
+  }
+
+  const sceneChat = url.pathname.match(/^\/api\/scenes\/([^/]+)\/chat$/);
+  if (sceneChat) {
+    const scene = data.scenes.find((s) => s.id === decodeURIComponent(sceneChat[1]));
+    if (!scene) return send(res, 404, { error: `scene ${sceneChat[1]} not found` });
+    return handleChat(req, res, data, withCharacters(data, scene));
   }
 
   const copy = url.pathname.match(/^\/api\/scenes\/([^/]+)\/copy$/);
@@ -421,20 +611,12 @@ async function handleApi(req, res, url) {
     return handleLineOrder(req, res, data, scene);
   }
 
-  const profile = url.pathname.match(/^\/api\/scenes\/([^/]+)\/profile$/);
-  if (profile) {
-    if (!data.scenes.some((s) => s.id === decodeURIComponent(profile[1]))) {
-      return send(res, 404, { error: `scene ${profile[1]} not found` });
-    }
-    return handleProfile(req, res);
-  }
-
   const characters = url.pathname.match(/^\/api\/scenes\/([^/]+)\/characters(?:\/([^/]+))?$/);
   if (characters) {
     const [sceneId, name] = characters.slice(1).map((p) => p && decodeURIComponent(p));
     const scene = data.scenes.find((s) => s.id === sceneId);
     if (!scene) return send(res, 404, { error: `scene ${sceneId} not found` });
-    return handleCharacters(req, res, data, scene, name);
+    return handleSceneCharacters(req, res, data, scene, name);
   }
 
   const match = url.pathname.match(/^\/api\/(scenes|lines)(?:\/([^/]+))?$/);

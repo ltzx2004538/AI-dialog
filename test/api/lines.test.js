@@ -55,6 +55,6 @@ test('reserved speakers Background and Narrator can be used without being charac
   const narrator = await app.api('POST', '/api/lines', { sceneId: 'S001', speaker: 'Narrator', en: 'Years later.' });
   assert.equal(background.status, 201);
   assert.equal(narrator.status, 201);
-  const cast = app.readData().scenes[0].characters.map((c) => c.name);
+  const cast = app.readData().works[0].characters.map((c) => c.name);
   assert.ok(!cast.includes('Background') && !cast.includes('Narrator'));
 });

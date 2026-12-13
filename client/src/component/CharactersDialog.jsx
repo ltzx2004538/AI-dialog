@@ -6,6 +6,25 @@ import ToggleButton from './ToggleButton.jsx';
 
 const EMPTY = { name: '', cnName: '', personality: '', source: '', useSource: true };
 
+// The work dialog manages every character of the work; the scene dialog manages who is in the scene, so its
+// delete only takes a character out of the scene.
+const SCOPE_KEYS = {
+  work: {
+    title: 'characters.workTitle',
+    hint: 'characters.workHint',
+    delete: 'characters.delete',
+    deleteConfirm: 'characters.deleteConfirm',
+    addLabel: 'characters.addLabel',
+  },
+  scene: {
+    title: 'characters.title',
+    hint: 'characters.hint',
+    delete: 'characters.remove',
+    deleteConfirm: 'characters.removeConfirm',
+    addLabel: 'characters.addNewLabel',
+  },
+};
+
 // Name + Chinese name + personality + source inputs, shared by the add form and the per-character edit form.
 // onGenerateProfile(character) -> Promise<{ personality }>: drafts the personality from the source; the writer saves it.
 function CharacterFields({ value, onChange, autoFocus, onGenerateProfile }) {
@@ -103,11 +122,26 @@ function CharacterFields({ value, onChange, autoFocus, onGenerateProfile }) {
   );
 }
 
-// Manage this scene's cast: characters are { name, cnName, personality, source, useSource }.
+// Manage a work's characters (scope 'work') or a scene's cast (scope 'scene'); characters are
+// { name, cnName, personality, source, useSource } and editing one always changes it for the whole work.
 // Each handler returns a promise; failures are shown inside the dialog.
-// lineCounts: { [name]: number of lines in this scene } — deleting a character deletes those lines, so it asks first.
-export default function CharactersDialog({ characters, lineCounts, onAdd, onUpdate, onDelete, onGenerateProfile, onClose }) {
+// lineCounts: { [name]: number of lines in the work / scene } — deleting (or removing from the scene) deletes those
+// lines, so it asks first.
+// others + onAddExisting(name): scene only, the work's characters not in the scene yet.
+export default function CharactersDialog({
+  scope = 'work',
+  characters,
+  others = [],
+  lineCounts,
+  onAdd,
+  onAddExisting,
+  onUpdate,
+  onDelete,
+  onGenerateProfile,
+  onClose,
+}) {
   const { t } = useTranslation();
+  const keys = SCOPE_KEYS[scope];
   const [draft, setDraft] = useState(EMPTY); // add form
   const [editing, setEditing] = useState(null); // name of the character being edited
   const [confirming, setConfirming] = useState(null); // name of the character waiting for delete confirmation
@@ -151,6 +185,10 @@ export default function CharactersDialog({ characters, lineCounts, onAdd, onUpda
   function deleteChar(name) {
     if (lineCounts[name]) setConfirming(name);
     else run(() => onDelete(name));
+  }
+
+  function addExisting(name) {
+    run(() => onAddExisting(name));
   }
 
   async function confirmDelete() {
@@ -200,7 +238,7 @@ export default function CharactersDialog({ characters, lineCounts, onAdd, onUpda
     if (confirming === name) {
       confirm = (
         <div className="confirm">
-          <span>{t('characters.deleteConfirm', { name, count })}</span>
+          <span>{t(keys.deleteConfirm, { name, count })}</span>
           <span className="confirm-buttons">
             <button type="button" className="danger" onClick={confirmDelete}>{t('characters.confirmDelete')}</button>
             <button type="button" onClick={cancelDelete}>{t('characters.cancel')}</button>
@@ -228,7 +266,7 @@ export default function CharactersDialog({ characters, lineCounts, onAdd, onUpda
           </div>
           <div className="character-actions">
             <IconButton icon="pencil" label={t('characters.edit')} onClick={() => editChar(character)} />
-            <IconButton icon="bin" label={t('characters.delete')} danger onClick={() => deleteChar(name)} />
+            <IconButton icon="bin" label={t(keys.delete)} danger onClick={() => deleteChar(name)} />
           </div>
         </div>
         {confirm}
@@ -238,12 +276,33 @@ export default function CharactersDialog({ characters, lineCounts, onAdd, onUpda
     );
   }
 
+  function renderError() {
+    if (!error) return null;
+    return <div className="error">⚠ {error}</div>;
+  }
+
+  function renderOthers() {
+    if (!others.length) return null;
+    return (
+      <div className="character-others">
+        <span className="modal-label">{t('characters.othersLabel')}</span>
+        <div className="character-others-list">
+          {others.map((character) => (
+            <button key={character.name} type="button" onClick={() => addExisting(character.name)}>
+              {t('characters.addExisting', { name: character.name })}
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   return createPortal(
     <div className="modal-backdrop" onMouseDown={closeOnBackdrop} onKeyDown={onKeyDown}>
       <div className="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby={titleId}>
-        <h2 id={titleId}>{t('characters.title')}</h2>
-        <p className="refine-hint">{t('characters.hint')}</p>
-        {error && <div className="error">⚠ {error}</div>}
+        <h2 id={titleId}>{t(keys.title)}</h2>
+        <p className="refine-hint">{t(keys.hint)}</p>
+        {renderError()}
 
         <ul className="character-list">
           {characters.map((character) => (
@@ -253,8 +312,10 @@ export default function CharactersDialog({ characters, lineCounts, onAdd, onUpda
           ))}
         </ul>
 
+        {renderOthers()}
+
         <form className="character-form" onSubmit={add}>
-          <span className="modal-label">{t('characters.addLabel')}</span>
+          <span className="modal-label">{t(keys.addLabel)}</span>
           <CharacterFields value={draft} onChange={setDraft} onGenerateProfile={onGenerateProfile} />
           {/* Close sits in the add form's row; type="button" keeps it from submitting. */}
           <div className="modal-actions">

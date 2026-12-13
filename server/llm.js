@@ -59,7 +59,8 @@ function publicLlms() {
   return listLlms().map(({ id, provider, model }) => ({ id, provider, model }));
 }
 
-async function chat(messages, llmId) {
+// timeoutMs: overrides LLM_TIMEOUT_MS for this call.
+async function chat(messages, llmId, timeoutMs) {
   const llm = findLlm(llmId);
 
   let res;
@@ -72,7 +73,7 @@ async function chat(messages, llmId) {
       },
       body: JSON.stringify({ model: llm.model, messages, temperature: 0.8 }),
       // Local models can be slow on first load.
-      signal: AbortSignal.timeout(Number(process.env.LLM_TIMEOUT_MS) || 120000),
+      signal: AbortSignal.timeout(timeoutMs || Number(process.env.LLM_TIMEOUT_MS) || 120000),
     });
   } catch (err) {
     throw httpError(502, `Cannot reach ${llm.id}: ${err.message}`);

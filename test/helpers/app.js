@@ -21,20 +21,25 @@ function freePort() {
   });
 }
 
-// Mock data: two scenes whose lines are interleaved in the flat list, like real files after some editing.
+// Mock data: one work with two scenes whose lines are interleaved in the flat list, like real files after some
+// editing, and a second, empty work. Characters belong to the work; each scene lists the names in its cast.
 function seedData() {
   const character = (name, cnName, personality) => ({ name, cnName, personality, source: '', useSource: true });
   return {
+    nextWorkNumber: 3,
     nextSceneNumber: 3,
     nextLineNumber: 5,
-    scenes: [
+    works: [
       {
-        id: 'S001',
-        name: 'Rooftop',
-        source: '',
-        characters: [character('Alex', '亚历克斯', '冷静、话少'), character('Sam', '萨姆', '爱开玩笑')],
+        id: 'W001',
+        name: 'Night City',
+        characters: [character('Alex', '亚历克斯', '冷静、话少'), character('Sam', '萨姆', '爱开玩笑'), character('Guard', '守卫', '')],
       },
-      { id: 'S002', name: 'Harbor', source: '', characters: [character('Guard', '守卫', '')] },
+      { id: 'W002', name: 'Empty', characters: [] },
+    ],
+    scenes: [
+      { id: 'S001', workId: 'W001', name: 'Rooftop', source: '', cast: ['Alex', 'Sam'] },
+      { id: 'S002', workId: 'W001', name: 'Harbor', source: '', cast: ['Guard'] },
     ],
     lines: [
       { id: 'L001', sceneId: 'S001', speaker: 'Sam', cn: '你迟到了。', en: 'You are late again tonight.' },
@@ -113,7 +118,7 @@ async function startApp(options = {}) {
     llm,
     files,
     readData: () => JSON.parse(fs.readFileSync(files.data, 'utf8')),
-    // kind: 'predict' or 'refine' (logs/<kind>.jsonl).
+    // kind: 'predict', 'refine' or 'chat' (logs/<kind>.jsonl).
     readLog: (kind = 'predict') =>
       fs
         .readFileSync(path.join(path.dirname(files.log), `${kind}.jsonl`), 'utf8')

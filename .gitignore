@@ -4,6 +4,7 @@ dist/
 .env
 logs/
 dialogue.json
+dialogue.json.*.bak
 .claude/hooks/.no-push
 .claude/settings.local.json
 .claude/hooks/.asked

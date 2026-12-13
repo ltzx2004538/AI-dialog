@@ -3,7 +3,8 @@ import { useTranslation } from '../translation/index.jsx';
 import SceneDialog from './SceneDialog.jsx';
 import SceneItem from './SceneItem.jsx';
 
-export default function SceneList({ scenes, lineCounts, onCreate, onRename, onCopy, onDelete }) {
+// characters: the work's characters, offered as the cast of a new scene.
+export default function SceneList({ scenes, characters, lineCounts, onCreate, onRename, onCopy, onDelete }) {
   const { t } = useTranslation();
   const [creating, setCreating] = useState(false);
 
@@ -15,7 +16,7 @@ export default function SceneList({ scenes, lineCounts, onCreate, onRename, onCo
     setCreating(false);
   }
 
-  // scene: { name, source }
+  // scene: { name, source, cast }
   function create(scene) {
     onCreate(scene);
     closeCreate();
@@ -23,7 +24,15 @@ export default function SceneList({ scenes, lineCounts, onCreate, onRename, onCo
 
   function renderCreateDialog() {
     if (!creating) return null;
-    return <SceneDialog title={t('sceneDialog.createTitle')} confirmText={t('sceneDialog.create')} onConfirm={create} onCancel={closeCreate} />;
+    return (
+      <SceneDialog
+        title={t('sceneDialog.createTitle')}
+        characters={characters}
+        confirmText={t('sceneDialog.create')}
+        onConfirm={create}
+        onCancel={closeCreate}
+      />
+    );
   }
 
   function renderScenes() {
