@@ -7,9 +7,13 @@ import {
   chatLlmId,
   chatStorageKey,
   markAdded,
+  markCharactersAdded,
   messagesToSend,
   parseStoredChat,
+  pendingCharacters,
   pendingLines,
+  replaceTarget,
+  replacedLine,
 } from '../../client/src/service/chat.js';
 
 test('each scene keeps its own conversation', () => {
@@ -132,4 +136,79 @@ test('messagesToSend leaves out the error code with the failed question', () => 
     { role: 'user', content: 'first' },
   ];
   assert.deepEqual(messagesToSend(messages), [{ role: 'user', content: 'first' }]);
+});
+
+const suggestedCharacters = [
+  { name: 'Robber A', cnName: '劫匪A', personality: '凶狠' },
+  { name: 'Robber B', cnName: '劫匪B', personality: '胆小' },
+];
+
+test('parseStoredChat keeps suggested characters and which were added; drops broken ones', () => {
+  const stored = JSON.stringify([
+    {
+      role: 'assistant',
+      content: '',
+      characters: [...suggestedCharacters, { name: '' }, { name: 'X' }],
+      addedCharacters: [0, 5, 'y'],
+    },
+    { role: 'assistant', content: 'Nobody.', characters: 'oops', addedCharacters: [0] },
+  ]);
+  assert.deepEqual(parseStoredChat(stored), [
+    { role: 'assistant', content: '', characters: suggestedCharacters, addedCharacters: [0] },
+    { role: 'assistant', content: 'Nobody.' },
+  ]);
+  assert.deepEqual(parseStoredChat(JSON.stringify([{ role: 'assistant', content: '', characters: [] }])), []);
+});
+
+test('messagesToSend puts suggested characters back in their block, after any lines', () => {
+  const [withBoth, onlyCharacters] = messagesToSend([
+    { role: 'assistant', content: 'Here.', lines: [suggested[0]], characters: suggestedCharacters, addedCharacters: [1] },
+    { role: 'assistant', content: '', characters: [suggestedCharacters[0]] },
+  ]);
+  assert.equal(
+    withBoth.content,
+    `Here.\n<lines>\n${JSON.stringify([suggested[0]])}\n</lines>\n<characters>\n${JSON.stringify(suggestedCharacters)}\n</characters>`
+  );
+  assert.equal(onlyCharacters.content, `<characters>\n${JSON.stringify([suggestedCharacters[0]])}\n</characters>`);
+});
+
+test('pendingCharacters and markCharactersAdded track which suggestions are already in the cast', () => {
+  const messages = [{ role: 'assistant', content: 'a', characters: suggestedCharacters, lines: suggested }];
+  assert.deepEqual(pendingCharacters(messages[0]), [0, 1]);
+  const once = markCharactersAdded(messages, 0, [1]);
+  assert.deepEqual(once[0].addedCharacters, [1]);
+  assert.deepEqual(pendingCharacters(once[0]), [0]);
+  // Lines are tracked separately.
+  assert.deepEqual(pendingLines(once[0]), [0, 1]);
+  assert.deepEqual(pendingCharacters(markCharactersAdded(once, 0, [0, 1])[0]), []);
+  assert.equal(messages[0].addedCharacters, undefined);
+});
+
+test('revisions keep their id: stored, and sent back to the model in the block', () => {
+  const revision = { id: 'L002', speaker: 'Alex', cn: '堵车。', en: 'Traffic.' };
+  const stored = JSON.stringify([{ role: 'assistant', content: '', lines: [revision, { ...suggested[0], id: 7 }], added: [] }]);
+  assert.deepEqual(parseStoredChat(stored), [{ role: 'assistant', content: '', lines: [revision], added: [] }]);
+  const [sent] = messagesToSend([{ role: 'assistant', content: '', lines: [revision, suggested[0]] }]);
+  assert.equal(sent.content, `<lines>\n${JSON.stringify([revision, suggested[0]])}\n</lines>`);
+});
+
+test('replaceTarget finds the script line a suggestion revises; none for new lines or deleted ones', () => {
+  const sceneLines = [{ id: 'L001', sceneId: 'S001', speaker: 'Sam', cn: '你迟到了。', en: 'You are late.' }];
+  assert.equal(replaceTarget({ id: 'L001', speaker: 'Sam', cn: 'x', en: 'y' }, sceneLines), sceneLines[0]);
+  assert.equal(replaceTarget(suggested[0], sceneLines), null);
+  assert.equal(replaceTarget({ id: 'L009', speaker: 'Sam', cn: 'x', en: '' }, sceneLines), null);
+});
+
+test('replacedLine keeps the old text for a language the model left empty', () => {
+  const target = { id: 'L001', speaker: 'Sam', cn: '你迟到了。', en: 'You are late.' };
+  assert.deepEqual(replacedLine({ id: 'L001', speaker: 'Sam', cn: '', en: 'Late again.' }, target), {
+    speaker: 'Sam',
+    cn: '你迟到了。',
+    en: 'Late again.',
+  });
+  assert.deepEqual(replacedLine({ id: 'L001', speaker: 'Narrator', cn: '新', en: 'New' }, target), {
+    speaker: 'Narrator',
+    cn: '新',
+    en: 'New',
+  });
 });

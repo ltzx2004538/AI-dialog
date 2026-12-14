@@ -22,6 +22,7 @@ const { summarizeCharacter } = require('./server/profile.js');
 const { refineLine } = require('./server/refine.js');
 const { cleanStyles, loadStyles, saveStyles } = require('./server/styles.js');
 const { translateLine } = require('./server/translate.js');
+const { removeFromTrash, restoreLine, sceneTrash, trashLine } = require('./server/trash.js');
 
 const PORT = process.env.PORT || 3000;
 const DATA_FILE = process.env.DIALOGUE_DATA_FILE || path.join(__dirname, 'dialogue.json');
@@ -43,7 +44,7 @@ function load() {
   try {
     raw = fs.readFileSync(DATA_FILE, 'utf8');
   } catch {
-    return { nextWorkNumber: 1, nextSceneNumber: 1, nextLineNumber: 1, works: [], scenes: [], lines: [] };
+    return { nextWorkNumber: 1, nextSceneNumber: 1, nextLineNumber: 1, works: [], scenes: [], lines: [], trash: [] };
   }
   const parsed = JSON.parse(raw);
   // Merging per-scene casts into one cast per work can drop a differing personality, so keep the old file once.
@@ -70,6 +71,8 @@ function migrate(data) {
   data.works = data.works.map((w) => ({ ...w, characters: w.characters.map(migrateCharacter) }));
   // source (the original script for the scene) came later; keep it right after the name.
   data.scenes = data.scenes.map(({ id, workId, name, source = '', cast = [], ...rest }) => ({ id, workId, name, source, cast, ...rest }));
+  // The bin (deleted lines that can still be restored) came later and starts empty.
+  if (!Array.isArray(data.trash)) data.trash = [];
   return data;
 }
 
@@ -261,6 +264,7 @@ async function handleWorks(req, res, data, id) {
     data.works.splice(index, 1);
     data.scenes = data.scenes.filter((s) => s.workId !== id);
     data.lines = data.lines.filter((l) => !sceneIds.includes(l.sceneId));
+    removeFromTrash(data, (t) => sceneIds.includes(t.sceneId));
     save(data);
     return send(res, 200, { id });
   }
@@ -305,6 +309,7 @@ async function handleScenes(req, res, data, id) {
   if (req.method === 'DELETE') {
     data.scenes.splice(index, 1);
     data.lines = data.lines.filter((l) => l.sceneId !== id);
+    removeFromTrash(data, (t) => t.sceneId === id);
     save(data);
     return send(res, 200, { id });
   }
@@ -358,13 +363,52 @@ async function handleLines(req, res, data, id) {
     return send(res, 200, data.lines[index]);
   }
 
+  // Into the bin, not gone: GET /api/scenes/:id/trash lists it and it can be restored.
   if (req.method === 'DELETE') {
-    data.lines.splice(index, 1);
+    trashLine(data, index);
     save(data);
     return send(res, 200, { id });
   }
 
   send(res, 405, { error: 'method not allowed' });
+}
+
+// A scene's bin: GET lists the deleted lines (most recent first); DELETE with body.ids deletes those for good.
+async function handleTrash(req, res, data, scene) {
+  if (req.method === 'GET') return send(res, 200, sceneTrash(data, scene.id));
+
+  if (req.method === 'DELETE') {
+    const { ids } = await readBody(req);
+    if (!Array.isArray(ids) || !ids.length) return send(res, 400, { error: 'ids must be a non-empty list of line IDs' });
+    const inBin = new Set(sceneTrash(data, scene.id).map((t) => t.id));
+    const unknown = ids.find((lineId) => !inBin.has(lineId));
+    if (unknown) return send(res, 400, { error: `line ${unknown} is not in the bin of ${scene.id}` });
+    removeFromTrash(data, (t) => t.sceneId === scene.id && ids.includes(t.id));
+    save(data);
+    return send(res, 200, sceneTrash(data, scene.id));
+  }
+
+  send(res, 405, { error: 'method not allowed' });
+}
+
+// Puts a deleted line back where it was (see server/trash.js) and resolves to the scene's lines in order.
+// The speaker may have left the cast since; they are still a character of the work (deleting a character
+// empties their bin), so they come back into the cast with the line.
+async function handleRestore(req, res, data, scene, lineId) {
+  if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });
+  const item = data.trash.find((t) => t.id === lineId && t.sceneId === scene.id);
+  if (!item) return send(res, 404, { error: `line ${lineId} not found in the bin of ${scene.id}` });
+  const speaker = item.speaker;
+  if (!SPECIAL_SPEAKERS.includes(speaker) && !scene.cast.includes(speaker)) {
+    const work = data.works.find((w) => w.id === scene.workId);
+    if (!work.characters.some((c) => c.name === speaker)) {
+      return send(res, 409, { error: `${speaker} is no longer a character of this work` });
+    }
+    scene.cast.push(speaker);
+  }
+  const line = restoreLine(data, item);
+  save(data);
+  send(res, 200, { line, lines: data.lines.filter((l) => l.sceneId === scene.id), cast: scene.cast });
 }
 
 async function handleRefine(req, res, data, id) {
@@ -403,6 +447,20 @@ async function handleLineOrder(req, res, data, scene) {
   data.lines = data.lines.map((l) => (l.sceneId === scene.id ? byId.get(ids[next++]) : l));
   save(data);
   send(res, 200, data.lines.filter((l) => l.sceneId === scene.id));
+}
+
+// body.ids: every scene ID of the work, in the new order. Like line-order: the work's scenes swap the slots they
+// already take in the flat list, other works' scenes do not move, IDs keep their numbers.
+async function handleSceneOrder(req, res, data, work) {
+  if (req.method !== 'PUT') return send(res, 405, { error: 'method not allowed' });
+  const { ids } = await readBody(req);
+  const byId = new Map(data.scenes.filter((s) => s.workId === work.id).map((s) => [s.id, s]));
+  const valid = Array.isArray(ids) && ids.length === byId.size && new Set(ids).size === ids.length && ids.every((id) => byId.has(id));
+  if (!valid) return send(res, 400, { error: `ids must list every scene of ${work.id} once` });
+  let next = 0;
+  data.scenes = data.scenes.map((s) => (s.workId === work.id ? byId.get(ids[next++]) : s));
+  save(data);
+  send(res, 200, data.scenes.filter((s) => s.workId === work.id));
 }
 
 // "Translate only": body.to ('cn' | 'en') is written from the other language; body.draft ({ cn, en }) is the writer's
@@ -446,8 +504,9 @@ async function handlePredict(req, res, data, scene) {
   send(res, 200, result);
 }
 
-// Story chat: body.messages is the whole conversation kept by the browser; resolves to { reply, lines, references }.
-// lines are suggested lines the writer may add with POST /api/lines; nothing is saved here.
+// Story chat: body.messages is the whole conversation kept by the browser; resolves to { reply, lines, characters, references }.
+// lines are suggested lines the writer may add with POST /api/lines, characters suggested new characters for
+// POST /api/scenes/:id/characters; nothing is saved here.
 async function handleChat(req, res, data, scene) {
   if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });
   const body = await readBody(req);
@@ -456,6 +515,7 @@ async function handleChat(req, res, data, scene) {
     sceneLines: data.lines.filter((l) => l.sceneId === scene.id),
     messages: body.messages,
     llmId: body.llm || undefined,
+    workNames: data.works.find((w) => w.id === scene.workId)?.characters.map((c) => c.name) || [],
   });
   send(res, 200, result);
 }
@@ -487,6 +547,7 @@ async function handleWorkCharacters(req, res, data, work, name) {
     cast[index] = character;
     for (const s of scenes) s.cast = s.cast.map((n) => (n === name ? character.name : n));
     data.lines = data.lines.map((l) => (speaksHere(l) ? { ...l, speaker: character.name } : l));
+    data.trash = data.trash.map((t) => (speaksHere(t) ? { ...t, speaker: character.name } : t));
     save(data);
     return send(res, 200, cast);
   }
@@ -496,6 +557,7 @@ async function handleWorkCharacters(req, res, data, work, name) {
     cast.splice(index, 1);
     for (const s of scenes) s.cast = s.cast.filter((n) => n !== name);
     data.lines = data.lines.filter((l) => !speaksHere(l));
+    removeFromTrash(data, speaksHere);
     save(data);
     return send(res, 200, cast);
   }
@@ -534,6 +596,7 @@ async function handleSceneCharacters(req, res, data, scene, name) {
   if (req.method === 'DELETE') {
     scene.cast = scene.cast.filter((n) => n !== name);
     data.lines = data.lines.filter((l) => !(l.sceneId === scene.id && l.speaker === name));
+    removeFromTrash(data, (t) => t.sceneId === scene.id && t.speaker === name);
     save(data);
     return send(res, 200, resolved());
   }
@@ -580,6 +643,13 @@ async function handleApi(req, res, url) {
     return handleWorkCharacters(req, res, data, work, name);
   }
 
+  const sceneOrder = url.pathname.match(/^\/api\/works\/([^/]+)\/scene-order$/);
+  if (sceneOrder) {
+    const work = data.works.find((w) => w.id === decodeURIComponent(sceneOrder[1]));
+    if (!work) return send(res, 404, { error: `work ${sceneOrder[1]} not found` });
+    return handleSceneOrder(req, res, data, work);
+  }
+
   const works = url.pathname.match(/^\/api\/works(?:\/([^/]+))?$/);
   if (works) return handleWorks(req, res, data, works[1] && decodeURIComponent(works[1]));
 
@@ -609,6 +679,15 @@ async function handleApi(req, res, url) {
     const scene = data.scenes.find((s) => s.id === decodeURIComponent(lineOrder[1]));
     if (!scene) return send(res, 404, { error: `scene ${lineOrder[1]} not found` });
     return handleLineOrder(req, res, data, scene);
+  }
+
+  const trash = url.pathname.match(/^\/api\/scenes\/([^/]+)\/trash(?:\/([^/]+)\/(restore))?$/);
+  if (trash) {
+    const [sceneId, lineId] = trash.slice(1).map((p) => p && decodeURIComponent(p));
+    const scene = data.scenes.find((s) => s.id === sceneId);
+    if (!scene) return send(res, 404, { error: `scene ${sceneId} not found` });
+    if (lineId) return handleRestore(req, res, data, scene, lineId);
+    return handleTrash(req, res, data, scene);
   }
 
   const characters = url.pathname.match(/^\/api\/scenes\/([^/]+)\/characters(?:\/([^/]+))?$/);

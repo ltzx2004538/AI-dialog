@@ -8,7 +8,8 @@ import IconButton from './IconButton.jsx';
 import TextInputDialog from './TextInputDialog.jsx';
 
 // onCopy(id, name): a new scene with this one's source and cast, without its lines.
-export default function SceneItem({ scene, lineCount, onRename, onCopy, onDelete }) {
+// dragHandleProps / dragClass: from SceneList, which owns the dragging; the grip only passes the events on.
+export default function SceneItem({ scene, lineCount, dragHandleProps, dragClass, onRename, onCopy, onDelete }) {
   const { t, tNodes } = useTranslation();
   // Copying again gives "name copy copy", so every copy's name is distinct and shows where it came from.
   const copyName = t('sceneDialog.copyName', { name: scene.name });
@@ -65,6 +66,7 @@ export default function SceneItem({ scene, lineCount, onRename, onCopy, onDelete
     }
     return (
       <div className="scene-actions">
+        <IconButton icon="grip" label={t('scene.reorder')} className="drag-handle" data-scene-id={scene.id} {...dragHandleProps} />
         <IconButton icon="copy" label={t('scene.copy')} onClick={startCopy} />
         <ActionMenu
           label={t('scene.actions')}
@@ -113,8 +115,11 @@ export default function SceneItem({ scene, lineCount, onRename, onCopy, onDelete
     return null;
   }
 
+  let className = 'scene-item';
+  if (dragClass) className += ` ${dragClass}`;
+
   return (
-    <li className="scene-item">
+    <li className={className} data-scene-id={scene.id}>
       <Link to={scenePath(scene.id)} className="scene-link">
         <span className="scene-name">{scene.name}</span>
         <span className="scene-meta">

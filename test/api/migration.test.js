@@ -93,7 +93,7 @@ test('per-scene casts merge into one work cast; the old file is kept as a backup
     ]);
     assert.deepEqual(data.scenes.map((s) => [s.workId, s.cast]), [['W001', ['Alex', 'Sam']], ['W001', ['Alex', 'Kim']]]);
     assert.equal(data.lines[1].speaker, 'Alex');
-    assert.deepEqual(Object.keys(data), ['nextWorkNumber', 'nextSceneNumber', 'nextLineNumber', 'works', 'scenes', 'lines']);
+    assert.deepEqual(Object.keys(data), ['nextWorkNumber', 'nextSceneNumber', 'nextLineNumber', 'works', 'scenes', 'lines', 'trash']);
     assert.deepEqual(JSON.parse(fs.readFileSync(app.files.data + '.before-works.bak', 'utf8')), old);
   } finally {
     await app.stop();

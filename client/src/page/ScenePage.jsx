@@ -7,6 +7,7 @@ import LineList from '../component/LineList.jsx';
 import PredictDialog from '../component/PredictDialog.jsx';
 import SceneDialog from '../component/SceneDialog.jsx';
 import StoryChat from '../component/StoryChat.jsx';
+import TrashDialog from '../component/TrashDialog.jsx';
 import {
   addToScene,
   chatAboutScene,
@@ -17,9 +18,12 @@ import {
   fetchLlms,
   fetchScenes,
   fetchStyles,
+  fetchTrash,
   fetchWorks,
   predictLines,
+  purgeTrash,
   refineLine,
+  restoreLine,
   translateLine,
   updateCharacter,
   updateLine,
@@ -42,10 +46,13 @@ import {
   chatLlmId,
   chatStorageKey,
   markAdded,
+  markCharactersAdded,
   messagesToSend,
   parseStoredChat,
+  replaceTarget,
+  replacedLine,
 } from '../service/chat.js';
-import { applyLineOrder } from '../service/lines.js';
+import { applyLineOrder, replaceSceneLines } from '../service/lines.js';
 import { sceneIdFromParam, workPath } from '../service/routes.js';
 import { readStorage, writeStorage } from '../service/storage.js';
 import { useTranslation } from '../translation/index.jsx';
@@ -60,6 +67,9 @@ export default function ScenePage() {
   const [scenes, setScenes] = useState(null);
   const [lines, setLines] = useState([]);
   const [showCharacters, setShowCharacters] = useState(false);
+  // The bin dialog's deleted lines; null while they load.
+  const [trashItems, setTrashItems] = useState(null);
+  const [showTrash, setShowTrash] = useState(false);
   const [showPredict, setShowPredict] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [error, setError] = useState('');
@@ -177,6 +187,48 @@ export default function ScenePage() {
     setShowCharacters(false);
   }
 
+  function openTrash() {
+    setTrashItems(null);
+    setShowTrash(true);
+    run(async () => {
+      try {
+        setTrashItems(await fetchTrash(sceneId));
+      } catch (err) {
+        setShowTrash(false);
+        throw err;
+      }
+    });
+  }
+
+  function closeTrash() {
+    setShowTrash(false);
+  }
+
+  // The restored line is back in its old place; its speaker may have rejoined the cast with it.
+  async function restoreFromTrash(lineId) {
+    const { lines: restored, cast } = await restoreLine(sceneId, lineId);
+    setLines((prev) => replaceSceneLines(prev, sceneId, restored));
+    setScenes((prev) => prev.map((s) => (s.id === sceneId ? { ...s, cast } : s)));
+    setTrashItems((prev) => prev.filter((item) => item.id !== lineId));
+  }
+
+  async function deleteForGood(ids) {
+    setTrashItems(await purgeTrash(sceneId, ids));
+  }
+
+  function renderTrashDialog() {
+    if (!showTrash) return null;
+    return (
+      <TrashDialog
+        items={trashItems}
+        cnNames={cnNames}
+        onRestore={restoreFromTrash}
+        onPurge={deleteForGood}
+        onClose={closeTrash}
+      />
+    );
+  }
+
   function openPredict() {
     setShowPredict(true);
   }
@@ -217,9 +269,13 @@ export default function ScenePage() {
     setChatLoading(true);
     setChatError('');
     try {
-      const { reply, lines } = await chatAboutScene(sceneId, { messages: messagesToSend(asked), llm: chatLlmProps.value });
+      const { reply, lines, characters } = await chatAboutScene(sceneId, {
+        messages: messagesToSend(asked),
+        llm: chatLlmProps.value,
+      });
       const answer = { role: 'assistant', content: reply };
       if (lines.length) Object.assign(answer, { lines, added: [] });
+      if (characters?.length) Object.assign(answer, { characters, addedCharacters: [] });
       updateChat((prev) => [...prev, answer]);
     } catch (err) {
       const errorCode = chatErrorCode(err);
@@ -236,17 +292,40 @@ export default function ScenePage() {
     sendChat(chatMessages[index].content, chatMessages.filter((_, i) => i !== index));
   }
 
-  // Suggested lines from a reply go to the end of the scene one by one, like predicted lines, so they keep their order.
+  // A suggestion with the ID of a script line replaces that line (same ID, same place); the others go to the end of the
+  // scene one by one, like predicted lines, so they keep their order.
   async function addChatLines(messageIndex, lineIndexes) {
     const message = chatMessages[messageIndex];
     setChatError('');
     try {
       for (const index of lineIndexes) {
-        const created = await createLine({ ...message.lines[index], sceneId });
-        setLines((prev) => [...prev, created]);
+        const { speaker, cn, en } = message.lines[index];
+        const target = replaceTarget(message.lines[index], sceneLines);
+        if (target) {
+          const updated = await updateLine(target.id, replacedLine(message.lines[index], target));
+          setLines((prev) => prev.map((l) => (l.id === updated.id ? updated : l)));
+        } else {
+          const created = await createLine({ speaker, cn, en, sceneId });
+          setLines((prev) => [...prev, created]);
+        }
         updateChat((prev) => markAdded(prev, messageIndex, [index]));
       }
       requestAnimationFrame(() => listEnd.current?.scrollIntoView({ behavior: 'smooth' }));
+    } catch (err) {
+      setChatError(err.message);
+    }
+  }
+
+  // Suggested characters join this scene's cast, and the work's character list as new characters, one by one in order.
+  async function addChatCharacters(messageIndex, characterIndexes) {
+    const message = chatMessages[messageIndex];
+    setChatError('');
+    try {
+      for (const index of characterIndexes) {
+        const { name, cnName, personality } = message.characters[index];
+        await addCharacter({ name, cnName, personality });
+        updateChat((prev) => markCharactersAdded(prev, messageIndex, [index]));
+      }
     } catch (err) {
       setChatError(err.message);
     }
@@ -401,6 +480,7 @@ export default function ScenePage() {
           {scene.id} · {t('scene.lineCount', { count: sceneLines.length })}
         </span>
         <div className="scene-header-actions">
+          <IconButton icon="bin" label={t('scene.trash')} onClick={openTrash} />
           <button type="button" onClick={openCharacters}>
             {t('characters.manage')}
           </button>
@@ -420,16 +500,19 @@ export default function ScenePage() {
       {renderCharactersDialog()}
       {renderPredictDialog()}
       {renderSettingsDialog()}
+      {renderTrashDialog()}
       <StoryChat
         messages={chatMessages}
         loading={chatLoading}
         error={chatError}
         disabled={!llms.length}
         cnNames={cnNames}
+        sceneLines={sceneLines}
         llmProps={chatLlmProps}
         onSend={sendChat}
         onRetry={retryChat}
         onAddLines={addChatLines}
+        onAddCharacters={addChatCharacters}
         onClear={clearChat}
       />
     </div>

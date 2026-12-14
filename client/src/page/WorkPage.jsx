@@ -17,6 +17,7 @@ import {
   generateProfile,
   updateCharacter,
   updateScene,
+  updateSceneOrder,
   updateWork,
 } from '../service/api.js';
 import {
@@ -27,6 +28,7 @@ import {
   setWorkCharacters,
   speakerLineCounts,
 } from '../service/cast.js';
+import { applyGroupOrder } from '../service/reorder.js';
 import { workIdFromParam } from '../service/routes.js';
 import { readStorage } from '../service/storage.js';
 import { useTranslation } from '../translation/index.jsx';
@@ -105,6 +107,18 @@ export default function WorkPage() {
         next.splice(prev.findIndex((s) => s.id === id) + 1, 0, created);
         return next;
       });
+    });
+
+  // Shown in the new order right away; if saving fails, reload so the cards match the file again.
+  const handleReorder = (ids) =>
+    run(async () => {
+      setScenes((prev) => applyGroupOrder(prev, (s) => s.workId === workId, ids));
+      try {
+        await updateSceneOrder(workId, ids);
+      } catch (err) {
+        setScenes(await fetchScenes());
+        throw err;
+      }
     });
 
   const handleDelete = (id) =>
@@ -233,6 +247,7 @@ export default function WorkPage() {
         onRename={handleRename}
         onCopy={handleCopy}
         onDelete={handleDelete}
+        onReorder={handleReorder}
       />
 
       {renderCharactersDialog()}

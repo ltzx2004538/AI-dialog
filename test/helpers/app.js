@@ -47,6 +47,7 @@ function seedData() {
       { id: 'L003', sceneId: 'S002', speaker: 'Guard', cn: '站住！', en: 'Stop right there!' },
       { id: 'L004', sceneId: 'S001', speaker: 'Background', cn: '雨下得更大了。', en: '' },
     ],
+    trash: [],
   };
 }
 

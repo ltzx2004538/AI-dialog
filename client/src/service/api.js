@@ -55,8 +55,20 @@ export const removeFromScene = (sceneId, name) => request('DELETE', sceneCastUrl
 export const fetchLines = () => request('GET', '/api/lines');
 export const createLine = (line) => request('POST', '/api/lines', line);
 export const updateLine = (id, line) => request('PUT', `/api/lines/${encodeURIComponent(id)}`, line);
+// Moves the line to its scene's bin; it can be restored from there.
 export const deleteLine = (id) => request('DELETE', `/api/lines/${encodeURIComponent(id)}`);
+
+const trashUrl = (sceneId) => `/api/scenes/${encodeURIComponent(sceneId)}/trash`;
+// The scene's deleted lines, most recent first: [{ id, sceneId, speaker, cn, en, deletedAt, after }].
+export const fetchTrash = (sceneId) => request('GET', trashUrl(sceneId));
+// Puts the line back where it was; resolves to { line, lines: the scene's lines in order, cast }.
+export const restoreLine = (sceneId, lineId) =>
+  request('POST', `${trashUrl(sceneId)}/${encodeURIComponent(lineId)}/restore`);
+// Deletes lines in the bin for good; resolves to what is left in the bin.
+export const purgeTrash = (sceneId, ids) => request('DELETE', trashUrl(sceneId), { ids });
 // ids: every line ID of the scene in the new order. Resolves to the scene's lines in that order.
+// ids: every scene ID of the work, in the new order; resolves to the work's scenes.
+export const updateSceneOrder = (workId, ids) => request('PUT', `/api/works/${encodeURIComponent(workId)}/scene-order`, { ids });
 export const updateLineOrder = (sceneId, ids) => request('PUT', `/api/scenes/${encodeURIComponent(sceneId)}/line-order`, { ids });
 // draft: optional edited { cn, en } to refine instead of the saved line. URLs in instruction are fetched as references.
 // Resolves to { versions: [{ cn, en }], references: [{ url, ok, chars?, error? }] }.

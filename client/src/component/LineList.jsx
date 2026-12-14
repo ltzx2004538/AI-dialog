@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { isMove, moveId } from '../service/reorder.js';
 import { useTranslation } from '../translation/index.jsx';
 import LineItem from './LineItem.jsx';
 
@@ -39,17 +40,9 @@ export default function LineList({ lines, lineProps, onReorder, children }) {
     return index;
   }
 
-  // Dropping a row right before or right after itself leaves the order as it is.
-  function isMove(from, to) {
-    return to !== from && to !== from + 1;
-  }
-
   function move(from, to) {
     if (!isMove(from, to)) return;
-    const ids = lines.map((l) => l.id);
-    const [id] = ids.splice(from, 1);
-    ids.splice(to > from ? to - 1 : to, 0, id);
-    onReorder(ids);
+    onReorder(moveId(lines.map((l) => l.id), from, to));
   }
 
   function startDrag(e) {

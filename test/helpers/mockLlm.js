@@ -27,7 +27,11 @@ function autoReply(system, last = '') {
     return JSON.stringify({ text: /into English/.test(system) ? 'Translated into English.' : '翻译成的中文。' });
   }
   if (/^Story discussion/.test(system)) {
-    // Suggests lines only when asked to, like a model following the "leave the block out" rule.
+    // Suggests characters or lines only when asked to, like a model following the "leave the block out" rules.
+    if (/character|人物/i.test(last)) {
+      const characters = [1, 2].map((i) => ({ name: `Extra ${i}`, cnName: `路人${i}`, personality: `性格${i}` }));
+      return `Mock story reply.\n<characters>\n${JSON.stringify(characters)}\n</characters>`;
+    }
     if (!/write|lines|台词/i.test(last)) return 'Mock story reply.';
     const speakers = system.match(/"speaker" must be one of: (.+?)\.\n/)[1].split(', ');
     const lines = speakers.slice(0, 2).map((speaker, i) => ({ speaker, cn: `建议${i + 1}`, en: `Suggested line ${i + 1}` }));

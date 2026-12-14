@@ -1,17 +1,33 @@
 import { Fragment, useEffect, useId, useRef, useState } from 'react';
-import { pendingLines } from '../service/chat.js';
+import { pendingCharacters, pendingLines, replaceTarget } from '../service/chat.js';
 import { speakerNames } from '../service/speakers.js';
 import { useTranslation } from '../translation/index.jsx';
 import IconButton from './IconButton.jsx';
 import LlmSelect from './LlmSelect.jsx';
 
 // Floating chat in the corner of the scene page for talking the plot through. The page owns the conversation.
-// messages: [{ role: 'user' | 'assistant', content, failed?, errorCode?, lines?, added? }]; onSend(text) -> Promise;
+// messages: [{ role: 'user' | 'assistant', content, failed?, errorCode?, lines?, added?, characters?, addedCharacters? }];
+// onSend(text) -> Promise;
 // onRetry(messageIndex) asks a failed question again; onClear() empties it.
-// A reply's suggested lines show as cards; onAddLines(messageIndex, lineIndexes) -> Promise appends them to the scene.
+// A reply's suggested lines show as cards; onAddLines(messageIndex, lineIndexes) -> Promise appends them to the scene,
+// or replaces the script line a suggestion names by id. sceneLines: the scene's lines, to show what would be replaced.
+// Suggested new characters show as cards too; onAddCharacters(messageIndex, characterIndexes) -> Promise adds them to the cast.
 // cnNames: { [character name]: Chinese name }. disabled: no LLM configured, so the button only explains why.
 // llmProps: { llms, value, onChange } for the chat's own model, picked in the header.
-export default function StoryChat({ messages, loading, error, disabled, cnNames, llmProps, onSend, onRetry, onAddLines, onClear }) {
+export default function StoryChat({
+  messages,
+  loading,
+  error,
+  disabled,
+  cnNames,
+  sceneLines,
+  llmProps,
+  onSend,
+  onRetry,
+  onAddLines,
+  onAddCharacters,
+  onClear,
+}) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState('');
@@ -74,39 +90,136 @@ export default function StoryChat({ messages, loading, error, disabled, cnNames,
     addLines(messageIndex, pendingLines(messages[messageIndex]));
   }
 
-  function renderAddButton(message, messageIndex, lineIndex) {
-    if (message.added.includes(lineIndex)) {
-      return <span className="chat-line-added">✓ {t('storyChat.added')}</span>;
+  async function addCharacters(messageIndex, characterIndexes) {
+    setAdding(true);
+    try {
+      await onAddCharacters(messageIndex, characterIndexes);
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  function addAllCharacters(messageIndex) {
+    addCharacters(messageIndex, pendingCharacters(messages[messageIndex]));
+  }
+
+  function renderAddCharacterButton(message, messageIndex, characterIndex) {
+    if (message.addedCharacters.includes(characterIndex)) {
+      return <span className="chat-line-added">✓ {t('storyChat.characterAdded')}</span>;
     }
     return (
-      <button type="button" disabled={adding} onClick={() => addLines(messageIndex, [lineIndex])}>
-        {t('storyChat.addLine')}
+      <button type="button" disabled={adding} onClick={() => addCharacters(messageIndex, [characterIndex])}>
+        {t('storyChat.addCharacter')}
       </button>
+    );
+  }
+
+  function renderSuggestedCharacter(message, messageIndex, character, characterIndex) {
+    let cnName = null;
+    if (character.cnName) cnName = <span className="chat-character-cn">{character.cnName}</span>;
+    let personality = null;
+    if (character.personality) personality = <span className="chat-character-note">{character.personality}</span>;
+    return (
+      <li key={characterIndex} className="chat-line">
+        <span className="chat-line-body">
+          <span className="chat-character-name">
+            {cnName}
+            <span>{character.name}</span>
+          </span>
+          {personality}
+        </span>
+        {renderAddCharacterButton(message, messageIndex, characterIndex)}
+      </li>
+    );
+  }
+
+  function renderAddAllCharacters(messageIndex, pending) {
+    if (pending.length < 2) return null;
+    return (
+      <button type="button" className="primary chat-add-all" disabled={adding} onClick={() => addAllCharacters(messageIndex)}>
+        {t('storyChat.addAllCharacters', { count: pending.length })}
+      </button>
+    );
+  }
+
+  function renderSuggestedCharacters(message, messageIndex) {
+    if (!message.characters?.length) return null;
+    return (
+      <div className="chat-suggestions">
+        <ol className="chat-lines">
+          {message.characters.map((character, i) => renderSuggestedCharacter(message, messageIndex, character, i))}
+        </ol>
+        {renderAddAllCharacters(messageIndex, pendingCharacters(message))}
+      </div>
+    );
+  }
+
+  // target: the script line this suggestion replaces, or null for a new line.
+  function renderAddButton(message, messageIndex, lineIndex, target) {
+    if (message.added.includes(lineIndex)) {
+      let done = t('storyChat.added');
+      if (target) done = t('storyChat.replaced');
+      return <span className="chat-line-added">✓ {done}</span>;
+    }
+    let label = t('storyChat.addLine');
+    if (target) label = t('storyChat.replaceLine');
+    return (
+      <button type="button" disabled={adding} onClick={() => addLines(messageIndex, [lineIndex])}>
+        {label}
+      </button>
+    );
+  }
+
+  function renderText(className, name, text, separator) {
+    if (!text) return null;
+    return (
+      <span className={className}>
+        {name}
+        {separator}
+        {text}
+      </span>
+    );
+  }
+
+  // Before it is replaced, the line in the script is shown above the suggestion so the two can be compared.
+  function renderReplaced(message, lineIndex, target) {
+    if (!target) return null;
+    if (message.added.includes(lineIndex)) return <span className="chat-line-target">{t('storyChat.replaceTarget', { id: target.id })}</span>;
+    const names = speakerNames(target.speaker, cnNames);
+    return (
+      <span className="chat-line-original">
+        <span className="chat-line-target">{t('storyChat.replaceTarget', { id: target.id })}</span>
+        {renderText('refine-text', names.cn, target.cn, '：')}
+        {renderText('refine-en', names.en, target.en, ': ')}
+      </span>
     );
   }
 
   function renderSuggestedLine(message, messageIndex, line, lineIndex) {
     const names = speakerNames(line.speaker, cnNames);
-    let cnText = null;
-    if (line.cn) cnText = <span className="refine-text">{names.cn}：{line.cn}</span>;
-    let enText = null;
-    if (line.en) enText = <span className="refine-en">{names.en}: {line.en}</span>;
+    const target = replaceTarget(line, sceneLines);
     return (
       <li key={lineIndex} className="chat-line">
         <span className="chat-line-body">
-          {cnText}
-          {enText}
+          {renderReplaced(message, lineIndex, target)}
+          {renderText('refine-text', names.cn, line.cn, '：')}
+          {renderText('refine-en', names.en, line.en, ': ')}
         </span>
-        {renderAddButton(message, messageIndex, lineIndex)}
+        {renderAddButton(message, messageIndex, lineIndex, target)}
       </li>
     );
   }
 
-  function renderAddAll(messageIndex, pending) {
+  // "Apply all" when any of them replaces a script line, since "add" would not say what happens to those.
+  function renderAddAll(message, messageIndex, pending) {
     if (pending.length < 2) return null;
+    let label = t('storyChat.addAll', { count: pending.length });
+    if (pending.some((i) => replaceTarget(message.lines[i], sceneLines))) {
+      label = t('storyChat.applyAll', { count: pending.length });
+    }
     return (
       <button type="button" className="primary chat-add-all" disabled={adding} onClick={() => addAll(messageIndex)}>
-        {t('storyChat.addAll', { count: pending.length })}
+        {label}
       </button>
     );
   }
@@ -118,7 +231,7 @@ export default function StoryChat({ messages, loading, error, disabled, cnNames,
         <ol className="chat-lines">
           {message.lines.map((line, lineIndex) => renderSuggestedLine(message, messageIndex, line, lineIndex))}
         </ol>
-        {renderAddAll(messageIndex, pendingLines(message))}
+        {renderAddAll(message, messageIndex, pendingLines(message))}
       </div>
     );
   }
@@ -127,6 +240,7 @@ export default function StoryChat({ messages, loading, error, disabled, cnNames,
   function renderContent(message) {
     if (message.content) return <div className="chat-message-text">{message.content}</div>;
     if (message.lines?.length) return <div className="chat-message-text">{t('storyChat.suggestedOnly')}</div>;
+    if (message.characters?.length) return <div className="chat-message-text">{t('storyChat.charactersOnly')}</div>;
     return null;
   }
 
@@ -148,12 +262,13 @@ export default function StoryChat({ messages, loading, error, disabled, cnNames,
   function renderMessage(message, index) {
     let className = `chat-message chat-${message.role}`;
     if (message.failed) className += ' chat-failed';
-    if (message.lines?.length) className += ' chat-with-lines';
+    if (message.lines?.length || message.characters?.length) className += ' chat-with-lines';
     return (
       <Fragment key={index}>
         <li className={className}>
           {renderContent(message)}
           {renderSuggestedLines(message, index)}
+          {renderSuggestedCharacters(message, index)}
         </li>
         {renderFailure(message, index)}
       </Fragment>
